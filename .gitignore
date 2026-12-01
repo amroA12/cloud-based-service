@@ -1,0 +1,9 @@
+venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+.env
+bench/out/
+spark-warehouse/
+metastore_db/
+key*.json
