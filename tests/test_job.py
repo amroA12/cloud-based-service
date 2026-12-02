@@ -1,6 +1,6 @@
 import os
 
-from job import clean_name, read_dataset, numeric_columns, profile, prepare
+from job import clean_name, read_dataset, numeric_columns, profile, prepare, run_supervised
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CSV = os.path.join(ROOT, "sample_data", "small_trips.csv")
@@ -49,3 +49,21 @@ def test_prepare_fill_missing(trips_df):
 def test_prepare_drop_missing(trips_df):
     out, rep = prepare(trips_df, {"drop_duplicates": False, "missing": "drop"})
     assert rep["rows_dropped_missing"] == 3 and out.count() == 27
+
+
+def test_supervised_regression(trips_df):
+    res, preds = run_supervised(trips_df, "fare_amount", ["trip_distance"])
+    assert res["status"] == "ok" and res["kind"] == "regression"
+    assert set(res["metrics"]) == {"rmse", "mae", "r2"}
+    assert "prediction" in preds.columns
+
+
+def test_supervised_classification(trips_df):
+    res, _ = run_supervised(trips_df, "payment_type", ["trip_distance", "fare_amount"])
+    assert res["kind"] == "classification" and 0 <= res["metrics"]["accuracy"] <= 1
+
+
+def test_supervised_skips_bad_target(trips_df):
+    from pyspark.sql.functions import lit
+    res, preds = run_supervised(trips_df.withColumn("k", lit(1)), "k", ["trip_distance"])
+    assert res["status"] == "skipped" and "distinct" in res["reason"] and preds is None

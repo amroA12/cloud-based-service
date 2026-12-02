@@ -1,5 +1,11 @@
+import math
 import re
 import sys
+import time
+from pyspark.ml.classification import LogisticRegression
+from pyspark.ml.evaluation import MulticlassClassificationEvaluator, RegressionEvaluator
+from pyspark.ml.feature import StringIndexer, VectorAssembler
+from pyspark.ml.regression import LinearRegression
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
@@ -145,3 +151,98 @@ def prepare(df, prep):
         "rows_dropped_missing": dropped,
         "filled_columns": filled,
     }
+
+
+def clean_float(v):
+    if v is None:
+        return None
+    v = float(v)
+    if math.isnan(v) or math.isinf(v):
+        return None
+    return v
+
+
+def supervised_kind(df, target):
+    distinct = df.agg(F.approx_count_distinct(F.col(f"`{target}`"))).first()[0]
+    if distinct < 2:
+        return "none"
+    if target in numeric_columns(df) and distinct > 10:
+        return "regression"
+    if distinct <= 10:
+        return "classification"
+    return "none"
+
+
+def skip_supervised(reason, target):
+    return {"task": "supervised", "status": "skipped", "target": target, "reason": reason}, None
+
+
+def run_supervised(df, target, features):
+    start = time.time()
+    if target not in df.columns:
+        return skip_supervised(f"Target '{target}' is not a column in the dataset.", target)
+    if target in features:
+        return skip_supervised(f"Target '{target}' cannot also be one of the features.", target)
+
+    nums = numeric_columns(df)
+    used = [c for c in features if c in nums and c in df.columns]
+    ignored = [c for c in features if c not in used]
+    if not used:
+        return skip_supervised("There are no numeric features to train a model on.", target)
+
+    kind = supervised_kind(df, target)
+    if kind == "none":
+        if target in nums:
+            reason = f"Target '{target}' has only one distinct value, so a supervised model cannot be trained."
+        else:
+            reason = f"Target '{target}' has too many distinct values to be used as a class label."
+        return skip_supervised(reason, target)
+
+    # n2sem el data train w test
+    data = df.select(*used, target).na.drop()
+    if kind == "classification":
+        data = data.withColumn("label_str", F.col(f"`{target}`").cast("string"))
+        data = StringIndexer(inputCol="label_str", outputCol="label", handleInvalid="skip").fit(data).transform(data)
+        label_col = "label"
+    else:
+        label_col = target
+    data = VectorAssembler(inputCols=used, outputCol="features_vec", handleInvalid="skip").transform(data)
+    train, test = data.randomSplit([0.8, 0.2], seed=42)
+    train_rows = train.count()
+    test_rows = test.count()
+
+    if kind == "regression":
+        model = LinearRegression(featuresCol="features_vec", labelCol=label_col, maxIter=20).fit(train)
+        coefs = model.coefficients
+        name = "LinearRegression"
+    else:
+        model = LogisticRegression(featuresCol="features_vec", labelCol=label_col, maxIter=20).fit(train)
+        coefs = model.coefficients if model.numClasses == 2 else model.coefficientMatrix.toArray()[0]
+        name = "LogisticRegression"
+
+    preds = model.transform(test)
+    if test_rows == 0:
+        metrics = {"rmse": None, "mae": None, "r2": None} if kind == "regression" else {"accuracy": None, "f1": None}
+    elif kind == "regression":
+        ev = RegressionEvaluator(labelCol=label_col, predictionCol="prediction")
+        metrics = {m: clean_float(ev.evaluate(preds, {ev.metricName: m})) for m in ["rmse", "mae", "r2"]}
+    else:
+        ev = MulticlassClassificationEvaluator(labelCol=label_col, predictionCol="prediction")
+        metrics = {m: clean_float(ev.evaluate(preds, {ev.metricName: m})) for m in ["accuracy", "f1"]}
+
+    sample = preds.select(*used, target, "prediction").limit(200)
+    result = {
+        "task": "supervised",
+        "status": "ok",
+        "kind": kind,
+        "model": name,
+        "target": target,
+        "features": used,
+        "ignored_features": ignored,
+        "train_rows": train_rows,
+        "test_rows": test_rows,
+        "metrics": metrics,
+        "coefficients": {c: clean_float(v) for c, v in zip(used, coefs)},
+        "seconds": round(time.time() - start, 2),
+    }
+    return result, sample
