@@ -1,6 +1,6 @@
 import os
 
-from job import clean_name, read_dataset, numeric_columns, profile
+from job import clean_name, read_dataset, numeric_columns, profile, prepare
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CSV = os.path.join(ROOT, "sample_data", "small_trips.csv")
@@ -33,3 +33,19 @@ def test_profile_measures(spark):
     assert pc["min"] is not None and pc["mean"] is not None
     pt = next(c for c in p["column_info"] if c["name"] == "payment_type")
     assert pt["distinct"] == 2 and pt["mean"] is None
+
+
+def test_prepare_drop_duplicates(trips_df):
+    out, rep = prepare(trips_df, {"drop_duplicates": True, "missing": "none"})
+    assert rep["duplicates_removed"] == 2 and out.count() == 28
+
+
+def test_prepare_fill_missing(trips_df):
+    out, rep = prepare(trips_df, {"drop_duplicates": False, "missing": "fill"})
+    assert out.filter("passenger_count is null or tip_amount is null").count() == 0
+    assert "passenger_count" in rep["filled_columns"] and out.count() == 30
+
+
+def test_prepare_drop_missing(trips_df):
+    out, rep = prepare(trips_df, {"drop_duplicates": False, "missing": "drop"})
+    assert rep["rows_dropped_missing"] == 3 and out.count() == 27

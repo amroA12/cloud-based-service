@@ -90,3 +90,58 @@ def profile(df, size_bytes):
         "size_bytes": size_bytes,
         "column_info": info,
     }
+
+
+INT_TYPES = (T.ByteType, T.ShortType, T.IntegerType, T.LongType)
+
+
+def prepare(df, prep):
+    rows_before = df.count()
+    if prep.get("drop_duplicates"):
+        df = df.dropDuplicates()
+    after_dups = df.count()
+
+    mode = prep.get("missing", "none")
+    dropped = 0
+    filled = []
+    if mode == "drop":
+        df = df.na.drop()
+        dropped = after_dups - df.count()
+    elif mode == "fill":
+        nums = numeric_columns(df)
+
+        # null count w el mean fe agg wa7da
+        exprs = []
+        for i, c in enumerate(df.columns):
+            col = F.col(f"`{c}`")
+            exprs.append(F.count(F.when(col.isNull(), 1)).alias(f"m{i}"))
+            if c in nums:
+                exprs.append(F.avg(col).alias(f"av{i}"))
+        r = df.agg(*exprs).first().asDict()
+
+        values = {}
+        for i, f in enumerate(df.schema.fields):
+            if int(r[f"m{i}"]) == 0:
+                continue
+            if f.name in nums:
+                mean = r[f"av{i}"]
+                if mean is None:
+                    continue
+                if isinstance(f.dataType, INT_TYPES):
+                    values[f.name] = int(round(mean))
+                else:
+                    values[f.name] = float(mean)
+            elif isinstance(f.dataType, T.StringType):
+                values[f.name] = "unknown"
+        if values:
+            df = df.na.fill(values)
+        filled = list(values.keys())
+
+    return df, {
+        "rows_before": rows_before,
+        "rows_after": df.count(),
+        "duplicates_removed": rows_before - after_dups,
+        "missing_mode": mode,
+        "rows_dropped_missing": dropped,
+        "filled_columns": filled,
+    }
