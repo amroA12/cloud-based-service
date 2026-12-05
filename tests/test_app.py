@@ -1,0 +1,81 @@
+import json
+import os
+
+import pytest
+from streamlit.testing.v1 import AppTest
+
+import cloud
+import config
+
+APP = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app.py")
+
+TASKS = {
+    "supervised": {"target": "fare", "features": ["dist"]},
+    "kmeans": {"k": 2, "features": ["dist", "fare"]},
+    "correlation": {"columns": ["dist", "fare"]},
+    "time_agg": {"time_col": "t", "value_col": "fare", "granularity": "day", "group_col": "pay"},
+}
+
+FILES = {
+    "summary.json": {
+        "tasks": [{"task": "supervised", "status": "ok", "seconds": 1.0},
+                  {"task": "kmeans", "status": "skipped", "seconds": 0.1, "reason": "no numeric features"},
+                  {"task": "correlation", "status": "ok", "seconds": 1.0},
+                  {"task": "time_agg", "status": "ok", "seconds": 1.0}],
+        "prep": {"rows_before": 10, "rows_after": 9, "duplicates_removed": 1,
+                 "missing_mode": "fill", "rows_dropped_missing": 0, "filled_columns": ["fare"]},
+    },
+    "profile_before.json": {"rows": 10, "columns": 2, "size_bytes": 100,
+                            "column_info": [{"name": "dist", "type": "double", "missing": 0}]},
+    "profile_after.json": {"rows": 9, "columns": 2, "size_bytes": 90,
+                           "column_info": [{"name": "dist", "type": "double", "missing": 0}]},
+    "supervised.json": {"task": "supervised", "status": "ok", "kind": "regression", "model": "LinearRegression",
+                        "target": "fare", "train_rows": 7, "test_rows": 2,
+                        "metrics": {"rmse": 1.0, "mae": 0.5, "r2": None},
+                        "coefficients": {"dist": 2.5}},
+    "kmeans.json": {"task": "kmeans", "status": "skipped", "reason": "no numeric features"},
+    "correlation.json": {"task": "correlation", "status": "ok", "columns": ["dist", "fare"],
+                         "matrix": [[1.0, None], [None, 1.0]], "top_pairs": []},
+    "time_agg.json": {"task": "time_agg", "status": "ok", "mode": "time", "note": None,
+                      "rows": [{"period": "2024-01-01 00:00:00", "count": 3, "avg_value": 1.0, "sum_value": 3.0}]},
+}
+
+
+@pytest.fixture
+def fake_cloud(monkeypatch):
+    monkeypatch.setattr(config, "BUCKET", "test-bucket")
+    monkeypatch.setattr(cloud, "list_datasets", lambda: [])
+    monkeypatch.setattr(cloud, "list_jobs", lambda: [])
+    monkeypatch.setattr(cloud, "refresh_job", lambda j: j)
+    monkeypatch.setattr(cloud, "read_json", lambda p: None)
+    monkeypatch.setattr(cloud, "read_bytes", lambda p: b"a,b\n1,2\n")
+    monkeypatch.setattr(cloud, "list_outputs", lambda j: [])
+
+
+def run_page(page):
+    at = AppTest.from_file(APP, default_timeout=30)
+    at.run()
+    if page != "Upload dataset":
+        at.sidebar.radio[0].set_value(page).run()
+    return at
+
+
+@pytest.mark.parametrize("page", ["Upload dataset", "New job", "Jobs", "Results"])
+def test_pages_empty_state(fake_cloud, page):
+    at = run_page(page)
+    assert not at.exception
+    if page != "Upload dataset":
+        assert len(at.info) == 1
+
+
+def test_results_with_fake_job(fake_cloud, monkeypatch):
+    job = {"job_id": "job-1", "dataset_name": "t.csv", "status": "completed", "config": json.dumps({"tasks": TASKS})}
+    monkeypatch.setattr(cloud, "list_jobs", lambda: [job])
+    monkeypatch.setattr(cloud, "read_json", lambda p: FILES.get(p.split("/")[-1]))
+    monkeypatch.setattr(cloud, "list_outputs", lambda j: [("summary.json", 10), ("kmeans.json", 5)])
+    at = run_page("Results")
+    assert not at.exception
+    headers = [h.value for h in at.header]
+    assert "Supervised learning" in headers and "Time aggregation" in headers
+    # el task el skipped talaa warning
+    assert any("no numeric features" in w.value for w in at.warning)
