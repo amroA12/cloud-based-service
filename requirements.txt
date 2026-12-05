@@ -1,6 +1,4 @@
 streamlit==1.39.0
-google-cloud-storage==2.18.2
-google-cloud-firestore==2.19.0
-google-cloud-dataproc==5.15.1
+boto3==1.35.36
 pandas==2.2.3
 pyarrow==17.0.0
