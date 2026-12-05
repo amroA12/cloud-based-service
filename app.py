@@ -352,6 +352,10 @@ def show_prep(prep):
     c3.metric("Duplicates removed", prep.get("duplicates_removed"))
     c4.metric("Rows dropped (missing)", prep.get("rows_dropped_missing"))
     st.write(f"Missing values mode: **{prep.get('missing_mode')}**")
+    if prep.get("rows_after") == 0:
+        st.error("All rows were removed during data preparation, so no task could run. Try 'fill' or 'none' for missing values.")
+    if prep.get("empty_columns"):
+        st.info("These columns are entirely empty, so the preparation ignored them: " + ", ".join(prep["empty_columns"]))
     if prep.get("filled_columns"):
         st.write("Filled columns: " + ", ".join(prep["filled_columns"]))
 

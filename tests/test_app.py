@@ -79,3 +79,27 @@ def test_results_with_fake_job(fake_cloud, monkeypatch):
     assert "Supervised learning" in headers and "Time aggregation" in headers
     # el task el skipped talaa warning
     assert any("no numeric features" in w.value for w in at.warning)
+
+
+def results_with_prep(monkeypatch, prep):
+    files = dict(FILES)
+    files["summary.json"] = dict(FILES["summary.json"], prep=prep)
+    job = {"job_id": "job-1", "dataset_name": "t.csv", "status": "completed", "config": json.dumps({"tasks": TASKS})}
+    monkeypatch.setattr(cloud, "list_jobs", lambda: [job])
+    monkeypatch.setattr(cloud, "read_json", lambda p: files.get(p.split("/")[-1]))
+    return run_page("Results")
+
+
+def test_results_no_rows_error(fake_cloud, monkeypatch):
+    prep = dict(FILES["summary.json"]["prep"], rows_after=0, empty_columns=[])
+    at = results_with_prep(monkeypatch, prep)
+    assert not at.exception
+    assert any("All rows were removed during data preparation" in e.value for e in at.error)
+
+
+def test_results_empty_columns_info(fake_cloud, monkeypatch):
+    prep = dict(FILES["summary.json"]["prep"], empty_columns=["x1", "x2"])
+    at = results_with_prep(monkeypatch, prep)
+    assert not at.exception
+    assert any("x1" in i.value and "x2" in i.value for i in at.info)
+    assert not at.error

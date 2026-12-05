@@ -121,3 +121,126 @@ def test_run_writes_error_json(spark, tmp_path):
     with pytest.raises(Exception):
         run(cfg, spark, write_prepared=False)
     assert (tmp_path / "out" / "error.json").exists()
+
+
+def make_df(spark, rows, schema):
+    return spark.createDataFrame(rows, schema)
+
+
+def empty_col_df(spark):
+    from pyspark.sql import types as T
+    schema = T.StructType([
+        T.StructField("a", T.DoubleType()), T.StructField("b", T.DoubleType()),
+        T.StructField("e", T.DoubleType()), T.StructField("t", T.DoubleType()),
+    ])
+    rows = [(float(i), float(i * 2 + (i % 3)), None, float(i % 4)) for i in range(20)]
+    return make_df(spark, rows, schema)
+
+
+def test_time_agg_timestamp_ntz(spark, tmp_path):
+    import pandas as pd
+    p = tmp_path / "ntz.parquet"
+    pdf = pd.DataFrame({"t": pd.to_datetime(["2024-01-01 10:00", "2024-01-02 11:00"]), "v": [1.0, 2.0]})
+    # spark mesh bytfham nanos, fa bnrg3ha micro
+    pdf.to_parquet(p, coerce_timestamps="us", allow_truncated_timestamps=True)
+    df = read_dataset(spark, str(p), "parquet")
+    assert df.schema["t"].dataType.simpleString() == "timestamp_ntz"
+    res, _ = run_time_agg(df, "t", "v", "day", None)
+    assert res["mode"] == "time"
+
+
+def test_prepare_drop_ignores_empty_column(spark):
+    df = empty_col_df(spark)
+    out, rep = prepare(df, {"missing": "drop"})
+    assert out.count() == 20 and rep["empty_columns"] == ["e"]
+
+
+def test_prepare_fill_reports_empty_and_none(spark, trips_df):
+    _, rep = prepare(empty_col_df(spark), {"missing": "fill"})
+    assert rep["empty_columns"] == ["e"]
+    _, rep2 = prepare(trips_df, {"missing": "none"})
+    assert rep2["empty_columns"] == []
+
+
+def test_run_skips_all_when_no_rows(spark, tmp_path):
+    import json
+    p = tmp_path / "d.csv"
+    p.write_text("a,b,c\n1,,3\n,2,3\n1,2,\n")
+    cfg = {"job_id": "t3", "input_path": str(p), "format": "csv",
+           "json_multiline": False, "size_bytes": 1, "output_prefix": str(tmp_path / "out"),
+           "prep": {"drop_duplicates": False, "missing": "drop"},
+           "tasks": {"kmeans": {"k": 2, "features": ["a", "b"]},
+                     "correlation": {"columns": ["a", "b"]}}}
+    summary = run(cfg, spark, write_prepared=False)
+    reason = "The dataset has no rows left after data preparation."
+    assert [t["status"] for t in summary["tasks"]] == ["skipped", "skipped"]
+    assert all(t["reason"] == reason and "seconds" in t for t in summary["tasks"])
+    saved = json.loads((tmp_path / "out" / "kmeans.json").read_text())
+    assert saved["status"] == "skipped" and saved["reason"] == reason
+
+
+def test_supervised_empty_feature(spark):
+    res, _ = run_supervised(empty_col_df(spark), "t", ["a", "e"])
+    assert res["status"] == "ok" and res["features"] == ["a"] and res["ignored_features"] == ["e"]
+
+
+def test_supervised_only_empty_features(spark):
+    res, _ = run_supervised(empty_col_df(spark), "t", ["e"])
+    assert res["status"] == "skipped" and "numeric features" in res["reason"]
+
+
+def test_supervised_empty_target(spark):
+    res, _ = run_supervised(empty_col_df(spark), "e", ["a"])
+    assert res["status"] == "skipped" and res["reason"] == "Target 'e' has no values."
+
+
+def test_supervised_too_few_rows(spark):
+    from pyspark.sql import types as T
+    schema = T.StructType([T.StructField("a", T.DoubleType()), T.StructField("y", T.DoubleType())])
+    df = make_df(spark, [(1.0, 1.0), (None, 2.0), (3.0, None)], schema)
+    res, _ = run_supervised(df, "y", ["a"])
+    assert res["status"] == "skipped" and res["reason"].endswith(".")
+
+
+def test_supervised_constant_string_target(spark):
+    from pyspark.sql import types as T
+    schema = T.StructType([T.StructField("a", T.DoubleType()), T.StructField("s", T.StringType())])
+    df = make_df(spark, [(float(i), "x") for i in range(5)], schema)
+    res, _ = run_supervised(df, "s", ["a"])
+    assert res["status"] == "skipped" and "only one distinct value" in res["reason"]
+
+
+def test_supervised_string_too_many(spark):
+    from pyspark.sql import types as T
+    schema = T.StructType([T.StructField("a", T.DoubleType()), T.StructField("s", T.StringType())])
+    df = make_df(spark, [(float(i), f"v{i}") for i in range(30)], schema)
+    res, _ = run_supervised(df, "s", ["a"])
+    assert "too many distinct values" in res["reason"]
+
+
+def test_kmeans_empty_feature(spark):
+    res, _ = run_kmeans(empty_col_df(spark), ["a", "b", "e"], 2)
+    assert res["status"] == "ok" and res["features"] == ["a", "b"] and res["ignored_features"] == ["e"]
+    res2, _ = run_kmeans(empty_col_df(spark), ["e"], 2)
+    assert res2["status"] == "skipped" and res2["reason"] == "There are no numeric features to cluster on."
+
+
+def test_correlation_empty_column(spark):
+    res = run_correlation(empty_col_df(spark), ["a", "b", "e"])
+    assert res["status"] == "ok" and res["columns"] == ["a", "b"] and res["ignored_columns"] == ["e"]
+    res2 = run_correlation(empty_col_df(spark), ["a", "e"])
+    assert res2["status"] == "skipped"
+
+
+def test_arabic_column_names(spark, tmp_path):
+    assert clean_name("الاسم") == "الاسم"
+    p = tmp_path / "ar.csv"
+    p.write_text("الاسم,السعر,الكمية\nأ,1.5,3\nب,2.5,5\nج,3.5,4\nد,4.0,9\n", encoding="utf-8")
+    df = read_dataset(spark, str(p), "csv")
+    assert df.columns == ["الاسم", "السعر", "الكمية"]
+    pr = profile(df, 1)
+    assert [c["name"] for c in pr["column_info"]][1] == "السعر"
+    res = run_correlation(df, ["السعر", "الكمية"])
+    assert res["status"] == "ok" and res["columns"] == ["السعر", "الكمية"]
+    res2, _ = run_kmeans(df, ["السعر", "الكمية"], 2)
+    assert res2["status"] == "ok"

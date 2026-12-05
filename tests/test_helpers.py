@@ -13,7 +13,7 @@ CSV = os.path.join(ROOT, "sample_data", "small_trips.csv")
 
 def test_clean_name_matches_app():
     import job
-    for n in ["Trip Zone", "a.b", "1st", " x ", "ok_name", "%"]:
+    for n in ["Trip Zone", "a.b", "1st", " x ", "ok_name", "%", "الاسم", "السعر ($)", "١٢"]:
         assert helpers.clean_name(n) == job.clean_name(n)
 
 
@@ -136,3 +136,14 @@ def test_inspect_csv_repeated_header():
     # nafs asami el spark: a, a_2, a_3
     r = helpers.inspect_upload("d.csv", b"a,a_2,a\n1,2,3\n")
     assert r["ok"] and r["columns"] == ["a", "a_2", "a_3"]
+
+
+def test_inspect_empty_column_not_numeric():
+    r = helpers.inspect_upload("a.csv", b"a,b,c\n1,,x\n2,,y\n")
+    assert r["numeric_columns"] == ["a"]
+
+
+def test_inspect_arabic_names():
+    r = helpers.inspect_upload("a.csv", "الاسم,السعر\nأ,1\nب,2\n".encode("utf-8"))
+    assert r["columns"] == ["الاسم", "السعر"] and r["numeric_columns"] == ["السعر"]
+    assert "السعر" in r["preview"].columns

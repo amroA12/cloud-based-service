@@ -11,7 +11,7 @@ SAMPLE_ROWS = 200
 
 
 def clean_name(name):
-    n = re.sub(r"[^A-Za-z0-9_]", "_", name.strip())
+    n = re.sub(r"[^\w]", "_", name.strip())
     if n == "":
         return "col"
     if n[0].isdigit():
@@ -81,7 +81,8 @@ def inspect_upload(filename, data):
 
     df.columns = clean_columns(df.columns)
     nums = [c for c in df.columns
-            if pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c])]
+            if pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c])
+            and df[c].notna().any()]
     return {
         "ok": True,
         "format": ext,

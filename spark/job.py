@@ -22,7 +22,7 @@ NUMERIC_TYPES = (
 
 
 def clean_name(name):
-    n = re.sub(r"[^A-Za-z0-9_]", "_", name.strip())
+    n = re.sub(r"[^\w]", "_", name.strip())
     if n == "":
         return "col"
     if n[0].isdigit():
@@ -106,6 +106,14 @@ def profile(df, size_bytes):
 INT_TYPES = (T.ByteType, T.ShortType, T.IntegerType, T.LongType)
 
 
+def non_null_counts(df, cols):
+    # 3dd el qiyam el mesh null le kol column fe agg wa7da
+    if not cols:
+        return {}
+    r = df.agg(*[F.count(F.col(f"`{c}`")).alias(f"n{i}") for i, c in enumerate(cols)]).first()
+    return {c: int(r[f"n{i}"]) for i, c in enumerate(cols)}
+
+
 def prepare(df, prep):
     rows_before = df.count()
     if prep.get("drop_duplicates"):
@@ -115,8 +123,14 @@ def prepare(df, prep):
     mode = prep.get("missing", "none")
     dropped = 0
     filled = []
+    empty = []
+    if mode in ("drop", "fill"):
+        counts = non_null_counts(df, df.columns)
+        empty = [c for c in df.columns if counts[c] == 0]
     if mode == "drop":
-        df = df.na.drop()
+        # el a3mda el fadya mnsheeluhash 3shan mayms7ush kol el rows
+        keep = [c for c in df.columns if c not in empty]
+        df = df.na.drop(subset=keep) if keep else df
         dropped = after_dups - df.count()
     elif mode == "fill":
         nums = numeric_columns(df)
@@ -155,6 +169,7 @@ def prepare(df, prep):
         "missing_mode": mode,
         "rows_dropped_missing": dropped,
         "filled_columns": filled,
+        "empty_columns": empty,
     }
 
 
@@ -190,14 +205,21 @@ def run_supervised(df, target, features):
         return skip_supervised(f"Target '{target}' cannot also be one of the features.", target)
 
     nums = numeric_columns(df)
-    used = [c for c in features if c in nums and c in df.columns]
+    cand = [c for c in features if c in nums and c in df.columns]
+    counts = non_null_counts(df, list(dict.fromkeys(cand + [target])))
+    if counts[target] == 0:
+        return skip_supervised(f"Target '{target}' has no values.", target)
+    used = [c for c in cand if counts[c] > 0]
     ignored = [c for c in features if c not in used]
     if not used:
         return skip_supervised("There are no numeric features to train a model on.", target)
 
     kind = supervised_kind(df, target)
     if kind == "none":
-        if target in nums:
+        distinct = df.agg(F.approx_count_distinct(F.col(f"`{target}`"))).first()[0]
+        if distinct == 0:
+            reason = f"Target '{target}' has no values."
+        elif distinct == 1:
             reason = f"Target '{target}' has only one distinct value, so a supervised model cannot be trained."
         else:
             reason = f"Target '{target}' has too many distinct values to be used as a class label."
@@ -205,6 +227,8 @@ def run_supervised(df, target, features):
 
     # n2sem el data train w test
     data = df.select(*used, target).na.drop()
+    if data.count() < 2:
+        return skip_supervised("Fewer than two rows are left after removing missing values, so a model cannot be trained.", target)
     if kind == "classification":
         data = data.withColumn("label_str", F.col(f"`{target}`").cast("string"))
         data = StringIndexer(inputCol="label_str", outputCol="label", handleInvalid="skip").fit(data).transform(data)
@@ -264,7 +288,9 @@ def run_kmeans(df, features, k):
     start = time.time()
     nums = numeric_columns(df)
     features = list(dict.fromkeys(features))
-    used = [c for c in features if c in df.columns and c in nums]
+    cand = [c for c in features if c in df.columns and c in nums]
+    counts = non_null_counts(df, cand)
+    used = [c for c in cand if counts[c] > 0]
     ignored = [c for c in features if c not in used]
     if not used:
         return skip_kmeans("There are no numeric features to cluster on.", k, ignored)
@@ -312,17 +338,20 @@ def run_kmeans(df, features, k):
 def run_correlation(df, columns):
     start = time.time()
     nums = numeric_columns(df)
-    used = [c for c in dict.fromkeys(columns) if c in df.columns and c in nums]
+    cand = [c for c in dict.fromkeys(columns) if c in df.columns and c in nums]
+    counts = non_null_counts(df, cand)
+    used = [c for c in cand if counts[c] > 0]
+    ignored = [c for c in dict.fromkeys(columns) if c not in used]
     if len(used) < 2:
         return {
-            "task": "correlation", "status": "skipped", "columns": used,
+            "task": "correlation", "status": "skipped", "columns": used, "ignored_columns": ignored,
             "reason": "At least two numeric columns are needed to compute a correlation.",
         }
 
     data = df.na.drop(subset=used)
     if data.count() < 2:
         return {
-            "task": "correlation", "status": "skipped", "columns": used,
+            "task": "correlation", "status": "skipped", "columns": used, "ignored_columns": ignored,
             "reason": "There are fewer than two rows without missing values, so a correlation cannot be computed.",
         }
     data = VectorAssembler(inputCols=used, outputCol="features_vec", handleInvalid="skip").transform(data)
@@ -341,6 +370,7 @@ def run_correlation(df, columns):
         "task": "correlation",
         "status": "ok",
         "columns": used,
+        "ignored_columns": ignored,
         "matrix": matrix,
         "top_pairs": pairs[:5],
         "seconds": round(time.time() - start, 2),
@@ -368,7 +398,7 @@ def run_time_agg(df, time_col, value_col, granularity, group_col):
     note = None
     if time_col in df.columns:
         dtype = df.schema[time_col].dataType
-        if isinstance(dtype, (T.TimestampType, T.DateType)):
+        if isinstance(dtype, (T.TimestampType, T.TimestampNTZType, T.DateType)):
             ts = F.col(f"`{time_col}`").cast("timestamp")
         elif isinstance(dtype, T.StringType):
             ts = F.to_timestamp(F.col(f"`{time_col}`"))
@@ -491,13 +521,17 @@ def run(config, spark, write_prepared=True):
         df.write.mode("overwrite").parquet(f"{out}/prepared")
     save_json(profile(df, config.get("size_bytes", 0)), f"{out}/profile_after.json")
 
+    no_rows = prep_report["rows_after"] == 0
     results = []
     for name in TASK_ORDER:
         if name not in config.get("tasks", {}):
             continue
         t0 = time.time()
         try:
-            res = run_one_task(name, config["tasks"][name], df, out)
+            if no_rows:
+                res = {"task": name, "status": "skipped", "reason": "The dataset has no rows left after data preparation."}
+            else:
+                res = run_one_task(name, config["tasks"][name], df, out)
         except Exception as e:
             res = {"task": name, "status": "error", "reason": str(e)}
         if "seconds" not in res:
