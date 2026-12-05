@@ -1,6 +1,6 @@
 import os
 
-from job import clean_name, read_dataset, numeric_columns, profile, prepare, run_supervised, run_kmeans, run_correlation
+from job import clean_name, read_dataset, numeric_columns, profile, prepare, run_supervised, run_kmeans, run_correlation, run_time_agg, run
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CSV = os.path.join(ROOT, "sample_data", "small_trips.csv")
@@ -87,3 +87,37 @@ def test_correlation(trips_df):
 
 def test_correlation_needs_two(trips_df):
     assert run_correlation(trips_df, ["fare_amount"])["status"] == "skipped"
+
+
+def test_time_agg_string_timestamp(trips_df):
+    res, out = run_time_agg(trips_df, "pickup_time", "fare_amount", "day", None)
+    assert res["mode"] == "time" and len(res["rows"]) == 3
+
+
+def test_time_agg_fallback(trips_df):
+    res, _ = run_time_agg(trips_df, "payment_type", "fare_amount", "day", "payment_type")
+    assert res["mode"] == "group" and res["note"] and len(res["rows"]) == 2
+
+
+def test_run_pipeline_local(spark, tmp_path):
+    # el run kolo locally 3ashan ne2kked en el files kolaha bttktb
+    cfg = {"job_id": "t1", "input_path": CSV, "format": "csv",
+           "json_multiline": False, "size_bytes": 100, "output_prefix": str(tmp_path / "out"),
+           "prep": {"drop_duplicates": True, "missing": "fill"},
+           "tasks": {"kmeans": {"k": 2, "features": ["trip_distance", "fare_amount"]},
+                     "correlation": {"columns": ["trip_distance", "fare_amount"]}}}
+    summary = run(cfg, spark, write_prepared=False)
+    assert [t["status"] for t in summary["tasks"]] == ["ok", "ok"]
+    assert (tmp_path / "out" / "profile_after.json").exists()
+    assert (tmp_path / "out" / "summary.json").exists()
+    assert all("seconds" in t for t in summary["tasks"])
+
+
+def test_run_writes_error_json(spark, tmp_path):
+    import pytest
+    cfg = {"job_id": "t2", "input_path": str(tmp_path / "missing.csv"), "format": "csv",
+           "json_multiline": False, "size_bytes": 1, "output_prefix": str(tmp_path / "out"),
+           "prep": {"drop_duplicates": False, "missing": "none"}, "tasks": {}}
+    with pytest.raises(Exception):
+        run(cfg, spark, write_prepared=False)
+    assert (tmp_path / "out" / "error.json").exists()

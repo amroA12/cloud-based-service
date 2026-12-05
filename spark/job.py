@@ -1,4 +1,7 @@
+import argparse
+import json
 import math
+import os
 import re
 import sys
 import time
@@ -342,3 +345,196 @@ def run_correlation(df, columns):
         "top_pairs": pairs[:5],
         "seconds": round(time.time() - start, 2),
     }
+
+
+def skip_time_agg(reason):
+    return {"task": "time_agg", "status": "skipped", "reason": reason}, None
+
+
+def run_time_agg(df, time_col, value_col, granularity, group_col):
+    start = time.time()
+    if granularity not in ("hour", "day", "month"):
+        granularity = "day"
+
+    # el value lazem tkon rakam, wla count bas
+    value = None
+    if value_col in df.columns and value_col in numeric_columns(df):
+        value = F.col(f"`{value_col}`").cast("double")
+    avg_e = F.avg(value) if value is not None else F.lit(None).cast("double")
+    sum_e = F.sum(value) if value is not None else F.lit(None).cast("double")
+
+    # nrab nesta5dem el time column
+    ts = None
+    note = None
+    if time_col in df.columns:
+        dtype = df.schema[time_col].dataType
+        if isinstance(dtype, (T.TimestampType, T.DateType)):
+            ts = F.col(f"`{time_col}`").cast("timestamp")
+        elif isinstance(dtype, T.StringType):
+            ts = F.to_timestamp(F.col(f"`{time_col}`"))
+        if ts is not None and df.filter(ts.isNotNull()).limit(1).count() == 0:
+            ts = None
+        if ts is None:
+            note = f"Column '{time_col}' could not be read as a date/time, so records were grouped by '{{g}}' instead."
+    else:
+        note = f"Column '{time_col}' was not found in the dataset, so records were grouped by '{{g}}' instead."
+
+    if ts is not None:
+        mode = "time"
+        key = F.date_format(F.date_trunc(granularity, ts), "yyyy-MM-dd HH:mm:ss")
+        key_name = "period"
+        df = df.filter(ts.isNotNull())
+    else:
+        # fallback: group by column
+        g = group_col if group_col in df.columns else None
+        if g is None:
+            strs = [f.name for f in df.schema.fields if isinstance(f.dataType, T.StringType) and f.name != time_col]
+            g = strs[0] if strs else None
+        if g is None:
+            return skip_time_agg(note.replace(" so records were grouped by '{g}' instead.", " and there is no column to group by instead."))
+        mode = "group"
+        key = F.col(f"`{g}`").cast("string")
+        key_name = "group"
+        note = note.format(g=g)
+
+    agg = (
+        df.groupBy(key.alias(key_name))
+        .agg(F.count(F.lit(1)).alias("count"), avg_e.alias("avg_value"), sum_e.alias("sum_value"))
+        .orderBy(key_name)
+        .limit(1000)
+    )
+    rows = [
+        {key_name: r[key_name], "count": int(r["count"]),
+         "avg_value": clean_float(r["avg_value"]), "sum_value": clean_float(r["sum_value"])}
+        for r in agg.collect()
+    ]
+    result = {
+        "task": "time_agg",
+        "status": "ok",
+        "mode": mode,
+        "note": note if mode == "group" else None,
+        "rows": rows,
+        "seconds": round(time.time() - start, 2),
+    }
+    return result, agg
+
+
+def split_s3(path):
+    bucket, key = path[len("s3://"):].split("/", 1)
+    return bucket, key
+
+
+def write_text(text, path):
+    if path.startswith("s3://"):
+        import boto3
+        bucket, key = split_s3(path)
+        boto3.client("s3").put_object(Bucket=bucket, Key=key, Body=text.encode("utf-8"))
+    else:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+
+
+def save_json(obj, path):
+    write_text(json.dumps(obj, indent=2), path)
+
+
+def save_pandas_csv(pdf, path):
+    write_text(pdf.to_csv(index=False), path)
+
+
+TASK_ORDER = ["supervised", "kmeans", "correlation", "time_agg"]
+
+
+def run_one_task(name, cfg, df, out):
+    if name == "supervised":
+        res, sample = run_supervised(df, cfg["target"], cfg.get("features", []))
+        csv = "supervised_predictions.csv"
+    elif name == "kmeans":
+        res, sample = run_kmeans(df, cfg.get("features", []), int(cfg.get("k", 3)))
+        csv = "kmeans_sample.csv"
+    elif name == "correlation":
+        res = run_correlation(df, cfg.get("columns", []))
+        sample = None
+        csv = "correlation.csv"
+    else:
+        res, sample = run_time_agg(df, cfg["time_col"], cfg.get("value_col"), cfg.get("granularity", "day"), cfg.get("group_col"))
+        csv = "time_agg.csv"
+
+    # el csv bte3 kol task
+    if res["status"] == "ok":
+        if name == "correlation":
+            import pandas as pd
+            cols = res["columns"]
+            pdf = pd.DataFrame(res["matrix"], columns=cols, index=cols)
+            pdf.index.name = "column"
+            write_text(pdf.to_csv(), f"{out}/{csv}")
+        elif sample is not None:
+            save_pandas_csv(sample.limit(1000).toPandas(), f"{out}/{csv}")
+    return res
+
+
+def run(config, spark, write_prepared=True):
+    start = time.time()
+    out = config["output_prefix"].rstrip("/")
+
+    try:
+        df = read_dataset(spark, config["input_path"], config["format"], config.get("json_multiline", False))
+        save_json(profile(df, config.get("size_bytes", 0)), f"{out}/profile_before.json")
+    except Exception as e:
+        save_json({"error": str(e)}, f"{out}/error.json")
+        raise
+
+    df, prep_report = prepare(df, config.get("prep", {}))
+    df = df.cache()
+    if write_prepared:
+        df.write.mode("overwrite").parquet(f"{out}/prepared")
+    save_json(profile(df, config.get("size_bytes", 0)), f"{out}/profile_after.json")
+
+    results = []
+    for name in TASK_ORDER:
+        if name not in config.get("tasks", {}):
+            continue
+        t0 = time.time()
+        try:
+            res = run_one_task(name, config["tasks"][name], df, out)
+        except Exception as e:
+            res = {"task": name, "status": "error", "reason": str(e)}
+        if "seconds" not in res:
+            res["seconds"] = round(time.time() - t0, 2)
+        save_json(res, f"{out}/{name}.json")
+        entry = {"task": name, "status": res["status"], "seconds": res["seconds"]}
+        if "reason" in res:
+            entry["reason"] = res["reason"]
+        results.append(entry)
+
+    summary = {
+        "job_id": config["job_id"],
+        "tasks": results,
+        "total_seconds": round(time.time() - start, 2),
+        "prep": prep_report,
+    }
+    save_json(summary, f"{out}/summary.json")
+    return summary
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", required=True)
+    args = ap.parse_args()
+
+    if args.config.startswith("s3://"):
+        import boto3
+        bucket, key = split_s3(args.config)
+        body = boto3.client("s3").get_object(Bucket=bucket, Key=key)["Body"].read().decode("utf-8")
+    else:
+        with open(args.config, encoding="utf-8") as f:
+            body = f.read()
+    config = json.loads(body)
+
+    spark = SparkSession.builder.appName(f"job-{config['job_id']}").getOrCreate()
+    run(config, spark)
+
+
+if __name__ == "__main__":
+    main()
