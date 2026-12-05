@@ -3,8 +3,10 @@ import re
 import sys
 import time
 from pyspark.ml.classification import LogisticRegression
-from pyspark.ml.evaluation import MulticlassClassificationEvaluator, RegressionEvaluator
-from pyspark.ml.feature import StringIndexer, VectorAssembler
+from pyspark.ml.clustering import KMeans
+from pyspark.ml.evaluation import ClusteringEvaluator, MulticlassClassificationEvaluator, RegressionEvaluator
+from pyspark.ml.feature import StandardScaler, StringIndexer, VectorAssembler
+from pyspark.ml.stat import Correlation
 from pyspark.ml.regression import LinearRegression
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
@@ -246,3 +248,97 @@ def run_supervised(df, target, features):
         "seconds": round(time.time() - start, 2),
     }
     return result, sample
+
+
+def skip_kmeans(reason, k, ignored):
+    return {
+        "task": "kmeans", "status": "skipped", "k": k,
+        "features": [], "ignored_features": ignored, "reason": reason,
+    }, None
+
+
+def run_kmeans(df, features, k):
+    start = time.time()
+    nums = numeric_columns(df)
+    features = list(dict.fromkeys(features))
+    used = [c for c in features if c in df.columns and c in nums]
+    ignored = [c for c in features if c not in used]
+    if not used:
+        return skip_kmeans("There are no numeric features to cluster on.", k, ignored)
+    if k < 2:
+        return skip_kmeans("K-Means needs k of at least 2.", k, ignored)
+
+    data = df.na.drop(subset=used)
+    if data.count() < k:
+        return skip_kmeans(f"There are fewer rows without missing values than k={k}, so clustering is not possible.", k, ignored)
+
+    # bnshel el scale 3shan el kmeans y2dar yfr2
+    data = VectorAssembler(inputCols=used, outputCol="features_vec", handleInvalid="skip").transform(data)
+    data = StandardScaler(inputCol="features_vec", outputCol="scaled", withStd=True, withMean=False).fit(data).transform(data)
+    model = KMeans(k=k, seed=42, maxIter=20, featuresCol="scaled", predictionCol="cluster").fit(data)
+    preds = model.transform(data)
+    sizes = {str(r["cluster"]): int(r["count"]) for r in preds.groupBy("cluster").count().collect()}
+
+    # el silhouette mesh bte4tghal lw fe cluster wa7da bas
+    silhouette = None
+    if len(sizes) >= 2:
+        silhouette = clean_float(ClusteringEvaluator(featuresCol="scaled", predictionCol="cluster").evaluate(preds))
+    avgs = preds.groupBy("cluster").avg(*[f"`{c}`" for c in used]).collect()
+    centers = []
+    for r in sorted(avgs, key=lambda r: r["cluster"]):
+        center = {"cluster": int(r["cluster"])}
+        for c in used:
+            center[c] = clean_float(r[f"avg({c})"])
+        centers.append(center)
+
+    sample = preds.select(*used, "cluster").limit(200)
+    result = {
+        "task": "kmeans",
+        "status": "ok",
+        "k": k,
+        "features": used,
+        "ignored_features": ignored,
+        "silhouette": silhouette,
+        "cluster_sizes": sizes,
+        "centers": centers,
+        "seconds": round(time.time() - start, 2),
+    }
+    return result, sample
+
+
+def run_correlation(df, columns):
+    start = time.time()
+    nums = numeric_columns(df)
+    used = [c for c in dict.fromkeys(columns) if c in df.columns and c in nums]
+    if len(used) < 2:
+        return {
+            "task": "correlation", "status": "skipped", "columns": used,
+            "reason": "At least two numeric columns are needed to compute a correlation.",
+        }
+
+    data = df.na.drop(subset=used)
+    if data.count() < 2:
+        return {
+            "task": "correlation", "status": "skipped", "columns": used,
+            "reason": "There are fewer than two rows without missing values, so a correlation cannot be computed.",
+        }
+    data = VectorAssembler(inputCols=used, outputCol="features_vec", handleInvalid="skip").transform(data)
+    arr = Correlation.corr(data, "features_vec", "pearson").head()[0].toArray()
+    matrix = [[clean_float(v) for v in row] for row in arr]
+
+    # a7sn 5 azwaag, mn gher nafs el column w mn gher tekrar
+    pairs = []
+    for i in range(len(used)):
+        for j in range(i + 1, len(used)):
+            if matrix[i][j] is not None:
+                pairs.append({"a": used[i], "b": used[j], "corr": matrix[i][j]})
+    pairs.sort(key=lambda p: abs(p["corr"]), reverse=True)
+
+    return {
+        "task": "correlation",
+        "status": "ok",
+        "columns": used,
+        "matrix": matrix,
+        "top_pairs": pairs[:5],
+        "seconds": round(time.time() - start, 2),
+    }

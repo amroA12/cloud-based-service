@@ -1,6 +1,6 @@
 import os
 
-from job import clean_name, read_dataset, numeric_columns, profile, prepare, run_supervised
+from job import clean_name, read_dataset, numeric_columns, profile, prepare, run_supervised, run_kmeans, run_correlation
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CSV = os.path.join(ROOT, "sample_data", "small_trips.csv")
@@ -67,3 +67,23 @@ def test_supervised_skips_bad_target(trips_df):
     from pyspark.sql.functions import lit
     res, preds = run_supervised(trips_df.withColumn("k", lit(1)), "k", ["trip_distance"])
     assert res["status"] == "skipped" and "distinct" in res["reason"] and preds is None
+
+
+def test_kmeans(trips_df):
+    res, sample = run_kmeans(trips_df, ["trip_distance", "fare_amount"], 3)
+    assert res["status"] == "ok" and len(res["centers"]) == 3
+    assert sum(res["cluster_sizes"].values()) == trips_df.na.drop(subset=["trip_distance", "fare_amount"]).count()
+
+
+def test_kmeans_skips_string_only(trips_df):
+    res, sample = run_kmeans(trips_df, ["payment_type"], 3)
+    assert res["status"] == "skipped" and sample is None
+
+
+def test_correlation(trips_df):
+    res = run_correlation(trips_df, ["trip_distance", "fare_amount", "tip_amount"])
+    assert len(res["matrix"]) == 3 and abs(res["matrix"][0][0] - 1.0) < 1e-9
+
+
+def test_correlation_needs_two(trips_df):
+    assert run_correlation(trips_df, ["fare_amount"])["status"] == "skipped"
