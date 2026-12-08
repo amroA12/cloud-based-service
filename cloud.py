@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import datetime, timezone
 from decimal import Decimal
 from functools import lru_cache
@@ -7,18 +8,12 @@ import boto3
 from botocore.exceptions import ClientError
 
 import config
-import helpers
 
 
 # el clients byt3emelo lazy 3ashan el import ma yehtagsh credentials
 @lru_cache(maxsize=None)
 def _s3():
     return boto3.client("s3", region_name=config.REGION)
-
-
-@lru_cache(maxsize=None)
-def _emr():
-    return boto3.client("emr", region_name=config.REGION)
 
 
 @lru_cache(maxsize=None)
@@ -91,8 +86,38 @@ def list_outputs(job_id):
     return out
 
 
+def _to_dynamo(x):
+    # DynamoDB mabt2balsh float, lazem Decimal
+    if isinstance(x, float):
+        return Decimal(str(x))
+    if isinstance(x, list):
+        return [_to_dynamo(i) for i in x]
+    if isinstance(x, dict):
+        return {k: _to_dynamo(v) for k, v in x.items()}
+    return x
+
+
+def list_benchmarks():
+    """benchmark.json documents, newest first."""
+    out = []
+    token = None
+    while True:
+        args = {"Bucket": config.BUCKET, "Prefix": "benchmarks/", "Delimiter": "/"}
+        if token:
+            args["ContinuationToken"] = token
+        resp = _s3().list_objects_v2(**args)
+        for p in resp.get("CommonPrefixes", []):
+            doc = read_json(p["Prefix"] + "benchmark.json")
+            if doc:
+                out.append(doc)
+        if not resp.get("IsTruncated"):
+            break
+        token = resp["NextContinuationToken"]
+    return sorted(out, key=lambda d: d.get("started_at") or "", reverse=True)
+
+
 def save_dataset(doc):
-    _dynamodb().Table("datasets").put_item(Item=doc)
+    _dynamodb().Table("datasets").put_item(Item=_to_dynamo(doc))
 
 
 def get_dataset(dataset_id):
@@ -106,7 +131,7 @@ def list_datasets():
 
 
 def save_job(doc):
-    _dynamodb().Table("jobs").put_item(Item=doc)
+    _dynamodb().Table("jobs").put_item(Item=_to_dynamo(doc))
 
 
 def list_jobs():
@@ -114,70 +139,35 @@ def list_jobs():
     return sorted(items, key=lambda d: d.get("created_at") or "", reverse=True)
 
 
-def find_cluster():
-    token = None
-    while True:
-        args = {"ClusterStates": ["WAITING", "RUNNING"]}
-        if token:
-            args["Marker"] = token
-        resp = _emr().list_clusters(**args)
-        for c in resp["Clusters"]:
-            if c["Name"] == config.CLUSTER_NAME:
-                return c["Id"]
-        token = resp.get("Marker")
-        if not token:
-            break
-    raise RuntimeError("The Spark cluster is not running. Start it first.")
+def get_job(job_id):
+    resp = _dynamodb().Table("jobs").get_item(Key={"job_id": job_id})
+    item = resp.get("Item")
+    return _clean(item) if item else None
 
 
-def submit_job(job_id, config_uri):
-    cluster_id = find_cluster()
-    step = {
-        "Name": job_id,
-        "ActionOnFailure": "CONTINUE",
-        "HadoopJarStep": {
-            "Jar": "command-runner.jar",
-            "Args": [
-                "spark-submit",
-                "--deploy-mode",
-                "client",
-                f"s3://{config.BUCKET}/code/job.py",
-                "--config",
-                config_uri,
-            ],
-        },
-    }
-    resp = _emr().add_job_flow_steps(JobFlowId=cluster_id, Steps=[step])
-    return (cluster_id, resp["StepIds"][0])
+def submit_job(job_id):
+    # the job document is already saved as "queued"; start the runner in the background
+    import sparkrun
+    return sparkrun.start_job_process(job_id)
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+    except (OSError, ValueError, TypeError):
+        return False
+    return True
 
 
 def refresh_job(job_doc):
+    # the runner writes the status to DynamoDB, so we just read the latest copy
     if job_doc["status"] in ("completed", "failed"):
         return job_doc
-
-    try:
-        resp = _emr().describe_step(ClusterId=job_doc["cluster_id"], StepId=job_doc["emr_step_id"])
-    except ClientError as e:
-        job_doc["status"] = "failed"
-        job_doc["error"] = str(e.response.get("Error", {}).get("Message", e))
-        job_doc["ended_at"] = datetime.now(timezone.utc).isoformat()
-        save_job(job_doc)
-        return job_doc
-
-    step = resp["Step"]
-    job_doc["status"] = helpers.map_state(step["Status"]["State"])
-    start, end = helpers.extract_times(step)
-    if start is not None:
-        job_doc["started_at"] = start.isoformat()
-    if end is not None:
-        job_doc["ended_at"] = end.isoformat()
-
-    if job_doc["status"] == "failed":
-        err = read_json(f"results/{job_doc['job_id']}/error.json")
-        if err and err.get("error"):
-            job_doc["error"] = err["error"]
-        else:
-            job_doc["error"] = step["Status"].get("FailureDetails", {}).get("Message") or "The job failed."
-
-    save_job(job_doc)
-    return job_doc
+    latest = get_job(job_doc["job_id"]) or job_doc
+    pid = latest.get("runner_pid")
+    if latest["status"] in ("queued", "running") and pid and not _pid_alive(pid):
+        latest["status"] = "failed"
+        latest["error"] = latest.get("error") or "The job runner stopped before the job finished."
+        latest["ended_at"] = datetime.now(timezone.utc).isoformat()
+        save_job(latest)
+    return latest

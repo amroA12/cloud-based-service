@@ -1,9 +1,8 @@
-from datetime import datetime, timezone
+import os
 from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
-from botocore.exceptions import ClientError
 
 import cloud
 
@@ -15,94 +14,65 @@ def saved(monkeypatch):
     return docs
 
 
-def make_job(status="running"):
-    return {"job_id": "j1", "status": status, "cluster_id": "c1", "emr_step_id": "s1"}
+def make_job(status="running", pid=None):
+    d = {"job_id": "j1", "status": status}
+    if pid is not None:
+        d["runner_pid"] = pid
+    return d
 
 
-def step_resp(state, timeline=None, details=None):
-    status = {"State": state, "Timeline": timeline or {}}
-    if details:
-        status["FailureDetails"] = details
-    return {"Step": {"Status": status}}
-
-
-def fake_emr(monkeypatch, resp=None, exc=None):
-    emr = MagicMock()
-    if exc:
-        emr.describe_step.side_effect = exc
-    else:
-        emr.describe_step.return_value = resp
-    monkeypatch.setattr(cloud, "_emr", lambda: emr)
-    return emr
-
-
-def test_submit_job_step(monkeypatch):
-    monkeypatch.setattr(cloud.config, "BUCKET", "bkt")
-    monkeypatch.setattr(cloud, "find_cluster", lambda: "c1")
-    emr = MagicMock()
-    emr.add_job_flow_steps.return_value = {"StepIds": ["s-9"]}
-    monkeypatch.setattr(cloud, "_emr", lambda: emr)
-    assert cloud.submit_job("j1", "s3://bkt/cfg.json") == ("c1", "s-9")
-    kw = emr.add_job_flow_steps.call_args.kwargs
-    step = kw["Steps"][0]
-    assert kw["JobFlowId"] == "c1"
-    assert step["Name"] == "j1"
-    assert step["ActionOnFailure"] == "CONTINUE"
-    assert step["HadoopJarStep"]["Jar"] == "command-runner.jar"
-    assert step["HadoopJarStep"]["Args"] == [
-        "spark-submit", "--deploy-mode", "client", "s3://bkt/code/job.py", "--config", "s3://bkt/cfg.json",
-    ]
-
-
-def test_refresh_running(monkeypatch, saved):
-    fake_emr(monkeypatch, step_resp("RUNNING"))
+def test_refresh_reads_latest_document(monkeypatch, saved):
+    monkeypatch.setattr(cloud, "get_job", lambda j: {"job_id": j, "status": "completed", "total_seconds": 3})
     out = cloud.refresh_job(make_job("queued"))
-    assert out["status"] == "running"
-    assert len(saved) == 1
-
-
-def test_refresh_completed_times_are_iso(monkeypatch, saved):
-    t1 = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc)
-    t2 = datetime(2026, 1, 1, 10, 5, tzinfo=timezone.utc)
-    fake_emr(monkeypatch, step_resp("COMPLETED", {"StartDateTime": t1, "EndDateTime": t2}))
-    out = cloud.refresh_job(make_job())
     assert out["status"] == "completed"
-    assert out["started_at"] == t1.isoformat()
-    assert out["ended_at"] == t2.isoformat()
+    assert saved == []
 
 
-def test_refresh_failed_uses_error_json(monkeypatch, saved):
-    fake_emr(monkeypatch, step_resp("FAILED", details={"Message": "emr msg"}))
-    monkeypatch.setattr(cloud, "read_json", lambda p: {"error": "bad column"})
-    out = cloud.refresh_job(make_job())
+def test_refresh_marks_failed_when_runner_died(monkeypatch, saved):
+    monkeypatch.setattr(cloud, "get_job", lambda j: make_job("running", pid=999999))
+    monkeypatch.setattr(cloud, "_pid_alive", lambda p: False)
+    out = cloud.refresh_job(make_job("running"))
     assert out["status"] == "failed"
-    assert out["error"] == "bad column"
-
-
-def test_refresh_failed_falls_back_to_failure_details(monkeypatch, saved):
-    fake_emr(monkeypatch, step_resp("FAILED", details={"Message": "emr msg"}))
-    monkeypatch.setattr(cloud, "read_json", lambda p: None)
-    assert cloud.refresh_job(make_job())["error"] == "emr msg"
-
-
-def test_refresh_client_error_marks_failed(monkeypatch, saved):
-    err = ClientError({"Error": {"Code": "InvalidRequestException", "Message": "no such step"}}, "DescribeStep")
-    fake_emr(monkeypatch, exc=err)
-    out = cloud.refresh_job(make_job())
-    assert out["status"] == "failed"
-    assert out["error"] == "no such step"
+    assert "runner stopped" in out["error"]
     assert out["ended_at"]
     assert len(saved) == 1
 
 
+def test_refresh_running_job_with_live_runner(monkeypatch, saved):
+    monkeypatch.setattr(cloud, "get_job", lambda j: make_job("running", pid=os.getpid()))
+    out = cloud.refresh_job(make_job("queued"))
+    assert out["status"] == "running"
+    assert saved == []
+
+
 def test_refresh_finished_job_makes_no_aws_call(monkeypatch, saved):
-    def boom():
+    def boom(_):
         raise AssertionError("AWS was called")
 
-    monkeypatch.setattr(cloud, "_emr", boom)
+    monkeypatch.setattr(cloud, "get_job", boom)
     job = make_job("completed")
     assert cloud.refresh_job(job) is job
     assert saved == []
+
+
+def test_submit_job_starts_runner(monkeypatch):
+    import sparkrun
+    started = []
+    monkeypatch.setattr(sparkrun, "start_job_process", lambda j: started.append(j) or 123)
+    assert cloud.submit_job("j1") == 123
+    assert started == ["j1"]
+
+
+def test_floats_are_saved_as_decimal(monkeypatch):
+    table = MagicMock()
+    db = MagicMock()
+    db.Table.return_value = table
+    monkeypatch.setattr(cloud, "_dynamodb", lambda: db)
+    cloud.save_job({"job_id": "j1", "total_seconds": 1.5, "task_seconds": {"kmeans": 0.25}, "n": [2.0]})
+    item = table.put_item.call_args.kwargs["Item"]
+    assert item["total_seconds"] == Decimal("1.5")
+    assert item["task_seconds"]["kmeans"] == Decimal("0.25")
+    assert item["n"] == [Decimal("2.0")]
 
 
 def test_decimals_become_plain_numbers(monkeypatch):

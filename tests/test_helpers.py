@@ -69,28 +69,18 @@ def test_inspect_header_only_csv_does_not_crash():
     assert not helpers.inspect_upload("a.csv", b"a,b\n")["ok"]
 
 
-def test_map_state():
-    assert helpers.map_state("PENDING") == "queued"
-    assert helpers.map_state("COMPLETED") == "completed"
-    assert helpers.map_state("FAILED") == "failed"
-    assert helpers.map_state("INTERRUPTED") == "failed"
+def test_speedup_table():
+    rows = helpers.speedup_table({1: 100.0, 2: 50.0, 4: 40.0, 8: 25.0})
+    assert [r["workers"] for r in rows] == [1, 2, 4, 8]
+    assert rows[0]["speedup"] == 1.0 and rows[0]["efficiency"] == 1.0
+    assert rows[1]["speedup"] == 2.0 and rows[1]["efficiency"] == 1.0
+    assert rows[2]["speedup"] == 2.5 and rows[2]["efficiency"] == 0.62
+    assert rows[3]["speedup"] == 4.0 and rows[3]["efficiency"] == 0.5
 
 
-def test_map_state_more():
-    assert helpers.map_state("RUNNING") == "running"
-    assert helpers.map_state("CANCEL_PENDING") == "running"
-    assert helpers.map_state("CANCELLED") == "failed"
-    assert helpers.map_state("WHATEVER") == "queued"
-
-
-def test_extract_times():
-    from datetime import datetime as D
-    t1, t2, t3 = D(2026, 1, 1, 10), D(2026, 1, 1, 10, 1), D(2026, 1, 1, 10, 5)
-    done = {"Status": {"State": "COMPLETED",
-                       "Timeline": {"CreationDateTime": t1, "StartDateTime": t2, "EndDateTime": t3}}}
-    assert helpers.extract_times(done) == (t2, t3)
-    waiting = {"Status": {"State": "PENDING", "Timeline": {"CreationDateTime": t1}}}
-    assert helpers.extract_times(waiting) == (None, None)
+def test_speedup_table_needs_baseline():
+    with pytest.raises(ValueError):
+        helpers.speedup_table({2: 10.0})
 
 
 DS = {"s3_path": "s3://b/x.csv", "format": "csv", "json_multiline": False, "size_bytes": 1}
@@ -107,7 +97,8 @@ def test_build_config_shape():
     tasks = {"correlation": {"columns": ["a", "b"]}}
     c = helpers.build_job_config("job-1", DS, "bk", PREP, tasks)
     assert list(c.keys()) == ["job_id", "input_path", "format", "json_multiline",
-                              "size_bytes", "output_prefix", "prep", "tasks"]
+                              "size_bytes", "output_prefix", "prep", "tasks", "workers", "partitions"]
+    assert c["workers"] == 1 and c["partitions"] == 0
     assert c["input_path"] == "s3://b/x.csv"
     assert c["output_prefix"] == "s3://bk/results/job-1"
     assert c["prep"] == PREP and c["tasks"] == tasks

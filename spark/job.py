@@ -8,7 +8,7 @@ import time
 from pyspark.ml.classification import LogisticRegression
 from pyspark.ml.clustering import KMeans
 from pyspark.ml.evaluation import ClusteringEvaluator, MulticlassClassificationEvaluator, RegressionEvaluator
-from pyspark.ml.feature import StandardScaler, StringIndexer, VectorAssembler
+from pyspark.ml.feature import IndexToString, StandardScaler, StringIndexer, VectorAssembler
 from pyspark.ml.stat import Correlation
 from pyspark.ml.regression import LinearRegression
 from pyspark.sql import SparkSession
@@ -231,7 +231,8 @@ def run_supervised(df, target, features):
         return skip_supervised("Fewer than two rows are left after removing missing values, so a model cannot be trained.", target)
     if kind == "classification":
         data = data.withColumn("label_str", F.col(f"`{target}`").cast("string"))
-        data = StringIndexer(inputCol="label_str", outputCol="label", handleInvalid="skip").fit(data).transform(data)
+        indexer = StringIndexer(inputCol="label_str", outputCol="label", handleInvalid="skip").fit(data)
+        data = indexer.transform(data)
         label_col = "label"
     else:
         label_col = target
@@ -259,7 +260,13 @@ def run_supervised(df, target, features):
         ev = MulticlassClassificationEvaluator(labelCol=label_col, predictionCol="prediction")
         metrics = {m: clean_float(ev.evaluate(preds, {ev.metricName: m})) for m in ["accuracy", "f1"]}
 
-    sample = preds.select(*used, target, "prediction").limit(200)
+    if kind == "classification":
+        # nrag3 rakam el class le esmo (0 -> cash, 1 -> card)
+        preds = IndexToString(inputCol="prediction", outputCol="predicted_label",
+                              labels=indexer.labels).transform(preds)
+        sample = preds.select(*used, target, F.col("predicted_label").alias("prediction")).limit(200)
+    else:
+        sample = preds.select(*used, target, "prediction").limit(200)
     result = {
         "task": "supervised",
         "status": "ok",
@@ -449,6 +456,13 @@ def run_time_agg(df, time_col, value_col, granularity, group_col):
     return result, agg
 
 
+def to_spark_path(path):
+    # Spark on our EC2 cluster reads S3 through the s3a connector (hadoop-aws)
+    if path.startswith("s3://"):
+        return "s3a://" + path[len("s3://"):]
+    return path
+
+
 def split_s3(path):
     bucket, key = path[len("s3://"):].split("/", 1)
     return bucket, key
@@ -509,7 +523,10 @@ def run(config, spark, write_prepared=True):
     out = config["output_prefix"].rstrip("/")
 
     try:
-        df = read_dataset(spark, config["input_path"], config["format"], config.get("json_multiline", False))
+        df = read_dataset(spark, to_spark_path(config["input_path"]), config["format"], config.get("json_multiline", False))
+        # nfs3 3dd el partitions le kol el tagareb 3shan el moqarna tkon 3adla
+        if int(config.get("partitions", 0)) > 0:
+            df = df.repartition(int(config["partitions"]))
         save_json(profile(df, config.get("size_bytes", 0)), f"{out}/profile_before.json")
     except Exception as e:
         save_json({"error": str(e)}, f"{out}/error.json")
@@ -518,7 +535,7 @@ def run(config, spark, write_prepared=True):
     df, prep_report = prepare(df, config.get("prep", {}))
     df = df.cache()
     if write_prepared:
-        df.write.mode("overwrite").parquet(f"{out}/prepared")
+        df.write.mode("overwrite").parquet(f"{to_spark_path(out)}/prepared")
     save_json(profile(df, config.get("size_bytes", 0)), f"{out}/profile_after.json")
 
     no_rows = prep_report["rows_after"] == 0
@@ -544,6 +561,8 @@ def run(config, spark, write_prepared=True):
 
     summary = {
         "job_id": config["job_id"],
+        "workers": config.get("workers"),
+        "partitions": config.get("partitions"),
         "tasks": results,
         "total_seconds": round(time.time() - start, 2),
         "prep": prep_report,
@@ -567,7 +586,7 @@ def main():
     config = json.loads(body)
 
     spark = SparkSession.builder.appName(f"job-{config['job_id']}").getOrCreate()
-    run(config, spark)
+    run(config, spark, write_prepared=config.get("write_prepared", True))
 
 
 if __name__ == "__main__":

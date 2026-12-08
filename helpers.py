@@ -94,22 +94,7 @@ def inspect_upload(filename, data):
     }
 
 
-def map_state(emr_state):
-    if emr_state in ("RUNNING", "CANCEL_PENDING"):
-        return "running"
-    if emr_state == "COMPLETED":
-        return "completed"
-    if emr_state in ("FAILED", "CANCELLED", "INTERRUPTED"):
-        return "failed"
-    return "queued"
-
-
-def extract_times(step):
-    tl = step["Status"]["Timeline"]
-    return (tl.get("StartDateTime"), tl.get("EndDateTime"))
-
-
-def build_job_config(job_id, dataset, bucket, prep, tasks):
+def build_job_config(job_id, dataset, bucket, prep, tasks, workers=1, partitions=0):
     if not tasks:
         raise ValueError("Pick at least one task to run.")
 
@@ -136,7 +121,27 @@ def build_job_config(job_id, dataset, bucket, prep, tasks):
         "output_prefix": f"s3://{bucket}/results/{job_id}",
         "prep": prep,
         "tasks": tasks,
+        "workers": int(workers),
+        "partitions": int(partitions),
     }
+
+
+def speedup_table(times):
+    """times: {workers: average seconds}. Returns rows with speedup and efficiency (baseline = 1 worker)."""
+    if 1 not in times or not times[1]:
+        raise ValueError("The 1-worker run is needed as the baseline.")
+    t1 = times[1]
+    rows = []
+    for n in sorted(times):
+        tn = times[n]
+        sp = t1 / tn if tn else None
+        rows.append({
+            "workers": n,
+            "seconds": round(tn, 2),
+            "speedup": round(sp, 2) if sp is not None else None,
+            "efficiency": round(sp / n, 2) if sp is not None else None,
+        })
+    return rows
 
 
 def new_id(prefix):

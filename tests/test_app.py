@@ -6,6 +6,7 @@ from streamlit.testing.v1 import AppTest
 
 import cloud
 import config
+import sparkrun
 
 APP = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app.py")
 
@@ -50,22 +51,37 @@ def fake_cloud(monkeypatch):
     monkeypatch.setattr(cloud, "read_json", lambda p: None)
     monkeypatch.setattr(cloud, "read_bytes", lambda p: b"a,b\n1,2\n")
     monkeypatch.setattr(cloud, "list_outputs", lambda j: [])
+    monkeypatch.setattr(cloud, "list_benchmarks", lambda: [])
+    monkeypatch.setattr(sparkrun, "alive_workers", lambda: 8)
 
 
-def run_page(page):
+PAGE_KEYS = {"Home": "home", "Upload dataset": "upload", "New job": "new_job", "Jobs": "jobs",
+             "Results": "results", "Performance": "performance"}
+
+
+def run_page(page, lang="en"):
     at = AppTest.from_file(APP, default_timeout=30)
+    at.session_state["lang"] = lang
+    at.session_state["page"] = PAGE_KEYS[page]
     at.run()
-    if page != "Upload dataset":
-        at.sidebar.radio[0].set_value(page).run()
     return at
 
 
-@pytest.mark.parametrize("page", ["Upload dataset", "New job", "Jobs", "Results"])
-def test_pages_empty_state(fake_cloud, page):
-    at = run_page(page)
+@pytest.mark.parametrize("page", list(PAGE_KEYS))
+@pytest.mark.parametrize("lang", ["en", "ar"])
+def test_pages_empty_state(fake_cloud, page, lang):
+    at = run_page(page, lang)
     assert not at.exception
-    if page != "Upload dataset":
+    if page == "Performance" and lang == "en":
+        assert any("No benchmarks yet" in i.value for i in at.info)
+    elif page not in ("Upload dataset", "Home", "Performance"):
         assert len(at.info) == 1
+
+
+def test_every_text_has_both_languages():
+    from i18n import TEXT
+    for key, pair in TEXT.items():
+        assert len(pair) == 2 and all(pair), key
 
 
 def test_results_with_fake_job(fake_cloud, monkeypatch):
@@ -75,8 +91,8 @@ def test_results_with_fake_job(fake_cloud, monkeypatch):
     monkeypatch.setattr(cloud, "list_outputs", lambda j: [("summary.json", 10), ("kmeans.json", 5)])
     at = run_page("Results")
     assert not at.exception
-    headers = [h.value for h in at.header]
-    assert "Supervised learning" in headers and "Time aggregation" in headers
+    headers = [h.value for h in at.subheader]
+    assert any("Supervised learning" in h for h in headers) and any("Time aggregation" in h for h in headers)
     # el task el skipped talaa warning
     assert any("no numeric features" in w.value for w in at.warning)
 
@@ -103,3 +119,27 @@ def test_results_empty_columns_info(fake_cloud, monkeypatch):
     assert not at.exception
     assert any("x1" in i.value and "x2" in i.value for i in at.info)
     assert not at.error
+
+
+def test_performance_shows_results(fake_cloud, monkeypatch):
+    bench = {"benchmark_id": "bench-1", "dataset_name": "t.csv", "status": "completed", "done": 12,
+             "total": 12, "partitions": 64, "cores_per_worker": 2, "tasks": ["kmeans"], "base_job": "job-1"}
+    rows = [{"workers": 1, "seconds": 100.0, "speedup": 1.0, "efficiency": 1.0},
+            {"workers": 2, "seconds": 55.0, "speedup": 1.82, "efficiency": 0.91}]
+    monkeypatch.setattr(cloud, "list_benchmarks", lambda: [bench])
+    monkeypatch.setattr(cloud, "read_json", lambda p: {"kmeans": rows, "total": rows} if p.endswith("results.json") else None)
+    at = run_page("Performance")
+    assert not at.exception
+    headers = [h.value for h in at.subheader]
+    assert any("K-Means clustering" in h for h in headers) and "Whole job" in headers
+    assert len(at.dataframe) == 2
+
+
+def test_results_in_arabic(fake_cloud, monkeypatch):
+    job = {"job_id": "job-1", "dataset_name": "t.csv", "status": "completed", "config": json.dumps({"tasks": TASKS})}
+    monkeypatch.setattr(cloud, "list_jobs", lambda: [job])
+    monkeypatch.setattr(cloud, "read_json", lambda p: FILES.get(p.split("/")[-1]))
+    at = run_page("Results", "ar")
+    assert not at.exception
+    assert any("تقرير تجهيز البيانات" in h.value for h in at.subheader)
+
